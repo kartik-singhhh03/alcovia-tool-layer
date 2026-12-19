@@ -262,12 +262,15 @@ function getProgress(caller: Caller, args: ToolArgs<"get_progress">) {
   return { entries };
 }
 
+// Results must score at least half of the best match, so one shared generic word ("session") is not enough.
 function searchFaqs(caller: Caller, args: ToolArgs<"search_faqs">) {
   const queryTokens = tokenize(args.query);
-  const results = getData()
+  const scored = getData()
     .faqs.filter((faq) => canSeeFaq(caller, faq))
-    .map((faq) => ({ faq, score: scoreFaq(queryTokens, faq) }))
-    .filter((match) => match.score > 0)
+    .map((faq) => ({ faq, score: scoreFaq(queryTokens, faq) }));
+  const bestScore = Math.max(0, ...scored.map((match) => match.score));
+  const results = scored
+    .filter((match) => match.score > 0 && match.score * 2 >= bestScore)
     .sort(
       (a, b) =>
         b.score - a.score ||
@@ -496,8 +499,16 @@ export function runTool(toolName: string, body: unknown): ToolOutcome {
 
   const caller = getCaller(request.data.caller_id, request.data.role);
 
-  const args = toolArgSchemas[toolName].safeParse(request.data.args ?? {});
+  const rawArgs = request.data.args ?? {};
+  const args = toolArgSchemas[toolName].safeParse(rawArgs);
   if (!args.success) {
+    const missingStudent = args.error.issues.some((issue) => issue.path[0] === "student_id") && rawArgs.student_id === undefined;
+    if (missingStudent && caller.studentIds.length > 1) {
+      throw new ToolError(
+        "needs_clarification",
+        `student_id is required and this caller can act for several students (${caller.studentIds.join(", ")}). Ask the user which student they mean; never pick one yourself.`,
+      );
+    }
     throw new ToolError("invalid_request", `Invalid arguments for ${toolName}: ${describeIssues(args.error)}`);
   }
 

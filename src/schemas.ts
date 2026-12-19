@@ -83,7 +83,8 @@ const ACTION_NOTE =
 
 const STUDENT_ID = {
   type: "string",
-  description: 'Student ID such as "ST001". Get it from list_students; never guess it.',
+  description:
+    'Student ID such as "ST001". Get it from list_students; never guess it. If omitted when the caller has several students, the tool returns needs_clarification: ask the user which one.',
   minLength: 1,
   maxLength: 50,
 } as const;

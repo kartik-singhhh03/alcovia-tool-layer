@@ -56,6 +56,12 @@ function handleError(error: unknown, _req: Request, res: Response, _next: NextFu
     sendError(res, "invalid_request", "Request body must be valid JSON.");
     return;
   }
+  // Body-parser rejections (too large, bad encoding) carry a 4xx status and are the client's fault.
+  const status = typeof error === "object" && error !== null && "status" in error ? Number(error.status) : 0;
+  if (status >= 400 && status < 500) {
+    sendError(res, "invalid_request", "The request body could not be read (it may be too large or badly encoded).", status);
+    return;
+  }
   console.error(error);
   sendError(res, "invalid_request", "The request could not be processed.", 500);
 }

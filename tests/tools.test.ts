@@ -286,6 +286,14 @@ describe("POST /tools/:tool_name request handling", () => {
     expect(res.body).toMatchObject({ ok: false, error: { code: "invalid_request" } });
   });
 
+  it("returns a 4xx invalid_request for an oversized body, not a server error", async () => {
+    const res = await request(app)
+      .post("/tools/log_feedback")
+      .send({ caller_id: "ST010", role: "teen", args: { student_id: "ST010", text: "x".repeat(200_000) } });
+    expect(res.status).toBe(413);
+    expect(res.body).toMatchObject({ ok: false, error: { code: "invalid_request" } });
+  });
+
   it("returns a JSON not_found envelope for unknown endpoints", async () => {
     const res = await request(app).get("/students");
     expect(res.status).toBe(404);
@@ -314,12 +322,27 @@ describe("sample calls", () => {
   it.each(loadSampleCalls().map((c) => [c.tool, c] as const))("%s matches data/sample_calls.json", async (tool, sample) => {
     const res = await request(app).post(`/tools/${tool}`).send(sample.request);
     expect(res.status).toBe(200);
-    if (tool === "search_faqs") {
-      const expected = sample.response as { ok: true; data: { results: unknown[] } };
-      expect(res.body.data.results[0]).toEqual(expected.data.results[0]);
-    } else {
-      expect(res.body).toEqual(sample.response);
-    }
+    expect(res.body).toEqual(sample.response);
+  });
+});
+
+describe("needs_clarification", () => {
+  it("asks which child when a parent of two omits student_id", async () => {
+    const res = await call("get_roadmap", "P004", "parent", {});
+    expect(res.status).toBe(422);
+    expect(res.body.error.code).toBe("needs_clarification");
+    expect(res.body.error.message).toContain("ST005, ST006");
+  });
+
+  it("asks which student when a coach omits student_id, and logs no action", async () => {
+    const res = await call("escalate_to_coach", "C01", "coach", { reason: "concern", summary: "s" });
+    expect(res.body.error.code).toBe("needs_clarification");
+    expect(fs.readFileSync(ACTIONS_LOG_PATH, "utf8")).toBe("");
+  });
+
+  it("stays invalid_request for a single-student caller or a malformed student_id", async () => {
+    expect((await call("list_sessions", "P001", "parent", {})).body.error.code).toBe("invalid_request");
+    expect((await call("get_progress", "P004", "parent", { student_id: "" })).body.error.code).toBe("invalid_request");
   });
 });
 
@@ -575,6 +598,11 @@ describe("search_faqs", () => {
   it("gives internal FAQs to coaches", async () => {
     expect((await faqIds("C01", "coach", "escalation SLA"))[0]).toBe("F021");
     expect((await faqIds("C02", "coach", "retention discount"))[0]).toBe("F020");
+  });
+
+  it("drops entries that share only one generic word with a strong match", async () => {
+    expect(await faqIds("ST004", "teen", "how long is a mentor session")).toEqual(["F004"]);
+    expect(await faqIds("P001", "parent", "can I get a refund")).toEqual(["F018", "F003"]);
   });
 
   it("returns no results for an unrelated query instead of a nearest guess", async () => {
@@ -1003,6 +1031,46 @@ describe("action log", () => {
     const feedback = await call("log_feedback", "ST010", "teen", { student_id: "ST010", text: "t" });
     expect(feedback.body.data.feedback.feedback_id).toBe("FB-0001");
   });
+});
+
+describe("privacy sweep", () => {
+  it("never leaks private fields or another family's data, for any caller and any student", async () => {
+    const data = getData();
+    const callers: [string, CallerRole][] = [
+      ...data.students.map((s) => [s.student_id, "teen"] as [string, CallerRole]),
+      ...data.parents.map((p) => [p.parent_id, "parent"] as [string, CallerRole]),
+      ...data.coaches.map((c) => [c.coach_id, "coach"] as [string, CallerRole]),
+    ];
+    const privateValues = [
+      ...data.sessions.map((s) => s.internal_note ?? "").filter((note) => note.trim() !== ""),
+      ...data.students.map((s) => s.phone),
+      ...data.parents.flatMap((p) => [p.phone, p.email, p.name]),
+      ...data.coaches.map((c) => c.email),
+    ];
+    const privateKeys = /"(internal_note|mentor_id|logged_by|phone|email|parent_ids|joined_on|summary_for_family|category|audience)"/;
+
+    for (const [callerId, role] of callers) {
+      const allowed = new Set(accessibleIds(callerId, role));
+      for (const student of data.students) {
+        for (const tool of ["get_roadmap", "list_sessions", "get_progress"]) {
+          const res = await call(tool, callerId, role, { student_id: student.student_id });
+          const text = JSON.stringify(res.body);
+          expect(text).not.toMatch(privateKeys);
+          for (const value of privateValues) {
+            expect(text).not.toContain(value);
+          }
+          if (!allowed.has(student.student_id)) {
+            expect(res.body.error.code).toBe("forbidden");
+            expect(text).not.toContain(student.name.trim());
+          }
+        }
+      }
+      const listed = JSON.stringify((await call("list_students", callerId, role)).body);
+      expect(listed).not.toMatch(privateKeys);
+      const faqs = JSON.stringify((await call("search_faqs", callerId, role, { query: "coach discount escalation SLA" })).body);
+      expect(faqs.includes("F020") || faqs.includes("F021")).toBe(role === "coach");
+    }
+  }, 30_000);
 });
 
 afterAll(() => {
