@@ -186,7 +186,9 @@ export const toolDefinitions: ToolDefinition[] = [
     name: "reschedule_session",
     description:
       "Move one upcoming scheduled session to a new start time. The caller must be able to act for the session's student. " +
-      "Programme rules (notice period, monthly limit, no sessions during the winter break) are enforced here; a refusal explains why and must not be retried with tweaked inputs. " +
+      "Rules enforced here: only 'scheduled' sessions, at least 12 hours before their current start; at most 3 reschedules per student per month; " +
+      "the new time must be in the future, outside the winter break (30 Dec to 3 Jan, IST), and must not clash with the student's or mentor's other sessions. " +
+      "Errors: not_found = unknown session_id, forbidden = not this caller's session, invalid_request = a rule was broken (the message says which; tell the user, do not retry with tweaked inputs). " +
       ACTION_NOTE,
     parameters: {
       type: "object",

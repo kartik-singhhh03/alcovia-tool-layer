@@ -101,6 +101,8 @@ export interface AppData {
   sessions: Session[];
   progressLogs: ProgressLog[];
   faqs: FAQ[];
+  // Successful actions, replayed from actions_log.jsonl. Empty in the original dataset.
+  actions: ActionLogEntry[];
 }
 
 export interface SampleCall {
@@ -165,14 +167,36 @@ export interface ApiError {
 
 export type ApiResponse<T> = ApiSuccess<T> | ApiError;
 
-export interface ActionLogEntry {
-  tool: "reschedule_session" | "escalate_to_coach" | "log_feedback";
+// One line of actions_log.jsonl. created_at is always meta.now, never the system clock.
+interface ActionBase {
+  created_at: string;
   caller_id: string;
   role: CallerRole;
   student_id: string;
-  details: Record<string, unknown>;
-  recorded_at: string;
 }
+
+export interface RescheduleAction extends ActionBase {
+  type: "reschedule_session";
+  session_id: string;
+  old_start: string;
+  new_start: string;
+}
+
+export interface EscalationAction extends ActionBase {
+  type: "escalate_to_coach";
+  task_id: string;
+  coach_id: string;
+  reason: string;
+  summary: string;
+}
+
+export interface FeedbackAction extends ActionBase {
+  type: "log_feedback";
+  feedback_id: string;
+  text: string;
+}
+
+export type ActionLogEntry = RescheduleAction | EscalationAction | FeedbackAction;
 
 // Thrown by auth and tool code; the HTTP layer turns it into an ApiError.
 export class ToolError extends Error {

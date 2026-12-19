@@ -4,7 +4,16 @@ import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { app } from "../src/app";
 import { canAccessStudent, getAccessibleStudents, getCaller, requireStudentAccess } from "../src/auth";
-import { ACTIONS_LOG_PATH, DATA_DIR, appendAction, getData, getNow, loadSampleCalls, resetData } from "../src/data";
+import {
+  ACTIONS_LOG_PATH,
+  DATA_DIR,
+  appendAction,
+  getData,
+  getNow,
+  loadSampleCalls,
+  reloadData,
+  resetData,
+} from "../src/data";
 import { TOOL_NAMES, toolArgSchemas } from "../src/schemas";
 import { ToolError } from "../src/types";
 import type { CallerRole, ToolDefinition } from "../src/types";
@@ -123,12 +132,13 @@ describe("POST /reset", () => {
 
   it("clears the action log", async () => {
     appendAction({
-      tool: "log_feedback",
+      type: "log_feedback",
+      created_at: "2026-12-21T10:00:00+05:30",
       caller_id: "ST010",
       role: "teen",
       student_id: "ST010",
-      details: { text: "test entry" },
-      recorded_at: "2026-12-21T10:00:00+05:30",
+      feedback_id: "FB-0001",
+      text: "test entry",
     });
     expect(fs.readFileSync(ACTIONS_LOG_PATH, "utf8")).toContain("test entry");
 
@@ -301,22 +311,14 @@ async function faqIds(callerId: string, role: CallerRole, query: string): Promis
 }
 
 describe("sample calls", () => {
-  const READ_TOOLS = ["list_students", "get_roadmap", "list_sessions", "get_progress"];
-  const ACTION_TOOLS = ["reschedule_session", "escalate_to_coach", "log_feedback"];
-
   it.each(loadSampleCalls().map((c) => [c.tool, c] as const))("%s matches data/sample_calls.json", async (tool, sample) => {
     const res = await request(app).post(`/tools/${tool}`).send(sample.request);
-    if (READ_TOOLS.includes(tool)) {
-      expect(res.status).toBe(200);
-      expect(res.body).toEqual(sample.response);
-    } else if (tool === "search_faqs") {
+    expect(res.status).toBe(200);
+    if (tool === "search_faqs") {
       const expected = sample.response as { ok: true; data: { results: unknown[] } };
-      expect(res.status).toBe(200);
       expect(res.body.data.results[0]).toEqual(expected.data.results[0]);
     } else {
-      expect(ACTION_TOOLS).toContain(tool);
-      expect(res.status).toBe(501);
-      expect(res.body.error.message).toMatch(/not implemented/);
+      expect(res.body).toEqual(sample.response);
     }
   });
 });
@@ -599,15 +601,407 @@ describe("search_faqs", () => {
   });
 });
 
-describe("action tools", () => {
+function logLines(): Record<string, unknown>[] {
+  const text = fs.readFileSync(ACTIONS_LOG_PATH, "utf8");
+  return text.split("\n").filter((line) => line !== "").map((line) => JSON.parse(line));
+}
+
+async function reschedule(callerId: string, role: CallerRole, sessionId: string, newDatetime: string) {
+  return call("reschedule_session", callerId, role, { session_id: sessionId, new_datetime: newDatetime });
+}
+
+function sessionStarts(sessionId: string): string[] {
+  return getData().sessions.filter((s) => s.session_id === sessionId).map((s) => s.start);
+}
+
+function expectRefused(res: request.Response, code: string, message?: RegExp) {
+  expect(res.body.ok).toBe(false);
+  expect(res.body.error.code).toBe(code);
+  if (message) {
+    expect(res.body.error.message).toMatch(message);
+  }
+  expect(logLines()).toEqual([]);
+}
+
+describe("reschedule_session: success", () => {
+  it("moves S005 for P014 exactly as in the sample and logs one record", async () => {
+    const res = await reschedule("P014", "parent", "S005", "2026-12-28T17:30:00+05:30");
+    expect(res.body).toEqual(loadSampleCalls().find((c) => c.tool === "reschedule_session")!.response);
+    const lines = logLines();
+    expect(lines).toEqual([
+      {
+        type: "reschedule_session",
+        created_at: "2026-12-21T10:00:00+05:30",
+        caller_id: "P014",
+        role: "parent",
+        student_id: "ST014",
+        session_id: "S005",
+        old_start: "2026-12-29T16:30:00+05:30",
+        new_start: "2026-12-28T17:30:00+05:30",
+      },
+    ]);
+  });
+
+  it("shows the new time in later list_sessions calls", async () => {
+    await reschedule("P014", "parent", "S005", "2026-12-28T17:30:00+05:30");
+    const res = await call("list_sessions", "P014", "parent", { student_id: "ST014", status: "upcoming" });
+    const s005 = res.body.data.sessions.find((s: { session_id: string }) => s.session_id === "S005");
+    expect(s005.start).toBe("2026-12-28T17:30:00+05:30");
+    expect(res.body.data.sessions.map((s: { session_id: string }) => s.session_id)).toEqual(["S067", "S005"]);
+  });
+
+  it("stores the supplied timezone form and returns the same instant in IST", async () => {
+    const res = await reschedule("P014", "parent", "S005", "2026-12-28T12:00:00Z");
+    expect(res.body.data.session.start).toBe("2026-12-28T17:30:00+05:30");
+    expect(sessionStarts("S005")).toEqual(["2026-12-28T12:00:00Z"]);
+  });
+
+  it("never returns internal fields", async () => {
+    const res = await reschedule("P014", "parent", "S005", "2026-12-28T17:30:00+05:30");
+    expect(Object.keys(res.body.data.session).sort()).toEqual([
+      "duration_min", "mentor_name", "session_id", "start", "status", "student_id", "summary", "type",
+    ]);
+    expect(JSON.stringify(res.body)).not.toMatch(/mentor_id|internal_note|M05/);
+  });
+});
+
+describe("reschedule_session: authorization", () => {
+  it("lets a parent move their own child's session, and a coach their student's", async () => {
+    expect((await reschedule("P004", "parent", "S002", "2026-12-27T16:00:00+05:30")).status).toBe(200);
+    expect((await reschedule("C02", "coach", "S003", "2026-12-27T10:00:00+05:30")).status).toBe(200);
+    expect(logLines()).toHaveLength(2);
+  });
+
+  it("forbids a parent from moving another family's session, without naming the student", async () => {
+    const res = await reschedule("P001", "parent", "S020", "2026-12-28T10:00:00+05:30");
+    expect(res.status).toBe(403);
+    expect(res.body.error.message).not.toMatch(/ST002|Diya|Kapoor/);
+    expectRefused(res, "forbidden");
+    expect(sessionStarts("S020")).toEqual(["2026-12-28T17:00:00+05:30"]);
+  });
+
+  it("forbids a teen from moving another student's session", async () => {
+    expectRefused(await reschedule("ST001", "teen", "S020", "2026-12-28T10:00:00+05:30"), "forbidden");
+  });
+
+  it("forbids a coach from moving an unassigned student's session", async () => {
+    expectRefused(await reschedule("C01", "coach", "S003", "2026-12-27T10:00:00+05:30"), "forbidden");
+  });
+
+  it("rejects an invalid caller or a role mismatch", async () => {
+    expectRefused(await reschedule("P999", "parent", "S005", "2026-12-28T17:30:00+05:30"), "forbidden");
+    expectRefused(await reschedule("P014", "teen", "S005", "2026-12-28T17:30:00+05:30"), "forbidden");
+  });
+});
+
+describe("reschedule_session: eligibility", () => {
+  it("returns not_found for an unknown session", async () => {
+    const res = await reschedule("P014", "parent", "S999", "2026-12-28T17:30:00+05:30");
+    expect(res.status).toBe(404);
+    expectRefused(res, "not_found");
+  });
+
+  it("rejects completed and cancelled sessions", async () => {
+    expectRefused(await reschedule("ST001", "teen", "S013", "2026-12-28T10:00:00+05:30"), "invalid_request", /completed/);
+    expectRefused(await reschedule("P005", "parent", "S009", "2026-12-28T10:00:00+05:30"), "invalid_request", /cancelled/);
+  });
+
+  it("rejects S006, still marked scheduled but already in the past", async () => {
+    expectRefused(await reschedule("P002", "parent", "S006", "2026-12-28T10:00:00+05:30"), "invalid_request", /already/);
+  });
+
+  it("rejects S007, which starts in less than 12 hours", async () => {
+    expectRefused(await reschedule("P008", "parent", "S007", "2026-12-28T10:00:00+05:30"), "invalid_request", /12 hours/);
+  });
+
+  it("accepts exactly 12 hours' notice but not one minute less", async () => {
+    const s001 = getData().sessions.find((s) => s.session_id === "S001")!;
+    s001.start = "2026-12-21T21:59:00+05:30";
+    expectRefused(await reschedule("ST001", "teen", "S001", "2026-12-23T18:00:00+05:30"), "invalid_request", /12 hours/);
+    s001.start = "2026-12-21T22:00:00+05:30";
+    expect((await reschedule("ST001", "teen", "S001", "2026-12-23T18:00:00+05:30")).status).toBe(200);
+  });
+
+  it("rejects a new time in the past or equal to meta.now", async () => {
+    expectRefused(await reschedule("ST001", "teen", "S001", "2026-12-20T18:00:00+05:30"), "invalid_request", /future/);
+    expectRefused(await reschedule("ST001", "teen", "S001", "2026-12-21T04:30:00Z"), "invalid_request", /future/);
+  });
+
+  it("rejects a new time without a timezone or with an impossible date", async () => {
+    expectRefused(await reschedule("ST001", "teen", "S001", "2026-12-28T17:30:00"), "invalid_request");
+    expectRefused(await reschedule("ST001", "teen", "S001", "2026-02-30T10:00:00+05:30"), "invalid_request");
+    expectRefused(await reschedule("ST001", "teen", "S001", "next tuesday"), "invalid_request");
+  });
+
+  it("rejects moving a session to the time it already has", async () => {
+    expectRefused(await reschedule("ST001", "teen", "S001", "2026-12-22T12:30:00Z"), "invalid_request", /already at that time/);
+  });
+});
+
+describe("reschedule_session: policies", () => {
+  it("allows three reschedules per student per month and refuses the fourth", async () => {
+    expect((await reschedule("P004", "parent", "S003", "2026-12-27T10:00:00+05:30")).status).toBe(200);
+    expect((await reschedule("P004", "parent", "S004", "2026-12-27T12:00:00+05:30")).status).toBe(200);
+    expect((await reschedule("C02", "coach", "S036", "2026-12-28T10:00:00+05:30")).status).toBe(200);
+    const fourth = await reschedule("P004", "parent", "S003", "2026-12-28T12:00:00+05:30");
+    expect(fourth.body.error).toMatchObject({ code: "invalid_request" });
+    expect(fourth.body.error.message).toMatch(/3 sessions this month/);
+    expect(logLines()).toHaveLength(3);
+    expect(sessionStarts("S003")).toEqual(["2026-12-27T10:00:00+05:30"]);
+  });
+
+  it("keeps each student's monthly limit independent, even for siblings", async () => {
+    await reschedule("P004", "parent", "S003", "2026-12-27T10:00:00+05:30");
+    await reschedule("P004", "parent", "S004", "2026-12-27T12:00:00+05:30");
+    await reschedule("P004", "parent", "S036", "2026-12-28T10:00:00+05:30");
+    expect((await reschedule("P004", "parent", "S002", "2026-12-27T16:00:00+05:30")).status).toBe(200);
+  });
+
+  it("counts earlier reschedules from the action log by month in IST", async () => {
+    const earlier = {
+      type: "reschedule_session" as const,
+      caller_id: "ST001",
+      role: "teen" as const,
+      student_id: "ST001",
+      session_id: "S015",
+      old_start: "2026-12-01T16:00:00+05:30",
+      new_start: "2026-12-01T16:00:00+05:30",
+    };
+    for (let i = 0; i < 3; i++) {
+      appendAction({ ...earlier, created_at: "2026-11-30T18:00:00Z" });
+    }
+    reloadData();
+    expect((await reschedule("ST001", "teen", "S001", "2026-12-23T18:00:00+05:30")).status).toBe(200);
+
+    resetData();
+    for (let i = 0; i < 3; i++) {
+      appendAction({ ...earlier, created_at: "2026-11-30T19:00:00Z" });
+    }
+    reloadData();
+    const res = await reschedule("ST001", "teen", "S001", "2026-12-23T18:00:00+05:30");
+    expect(res.body.error.message).toMatch(/3 sessions this month/);
+  });
+
   it.each([
-    ["reschedule_session", { session_id: "S005", new_datetime: "2026-12-28T17:30:00+05:30" }, "P014", "parent"],
-    ["escalate_to_coach", { student_id: "ST009", reason: "mentor_change", summary: "Needs a new mentor." }, "P009", "parent"],
-    ["log_feedback", { student_id: "ST010", text: "Too fast." }, "ST010", "teen"],
-  ] as const)("%s is still reported as not implemented and logs nothing", async (tool, args, callerId, role) => {
-    const res = await call(tool, callerId, role, args);
-    expect(res.status).toBe(501);
+    ["30 December", "2026-12-30T10:00:00+05:30"],
+    ["31 December", "2026-12-31T18:00:00+05:30"],
+    ["1 January", "2027-01-01T18:00:00+05:30"],
+    ["3 January", "2027-01-03T18:00:00+05:30"],
+    ["30 December in IST, still 29 December in UTC", "2026-12-29T19:00:00Z"],
+    ["a session that runs past midnight into 30 December", "2026-12-29T23:30:00+05:30"],
+  ])("rejects a new time in the winter break: %s", async (_label, newDatetime) => {
+    expectRefused(await reschedule("ST001", "teen", "S001", newDatetime), "invalid_request", /winter break/);
+    expect(sessionStarts("S001")).toEqual(["2026-12-22T18:00:00+05:30"]);
+  });
+
+  it.each([
+    ["29 December", "2026-12-29T10:00:00+05:30"],
+    ["4 January", "2027-01-04T10:00:00+05:30"],
+    ["4 January in IST, still 3 January in UTC", "2027-01-03T19:00:00Z"],
+  ])("allows a new time just outside the winter break: %s", async (_label, newDatetime) => {
+    expect((await reschedule("ST001", "teen", "S001", newDatetime)).status).toBe(200);
+  });
+});
+
+describe("reschedule_session: conflicts", () => {
+  it("rejects a slot overlapping the same student's other scheduled session", async () => {
+    expectRefused(await reschedule("P004", "parent", "S003", "2026-12-24T17:30:00+05:30"), "invalid_request", /student already has/);
+  });
+
+  it("rejects a slot overlapping the mentor's other session, without revealing it", async () => {
+    const res = await reschedule("ST001", "teen", "S001", "2026-12-27T17:15:00+05:30");
+    expectRefused(res, "invalid_request", /mentor is not available/);
+    expect(res.body.error.message).not.toMatch(/S044|ST008|Tara|M01/);
+  });
+
+  it("accepts slots that only touch another session at its start or end", async () => {
+    expect((await reschedule("ST001", "teen", "S001", "2026-12-27T16:15:00+05:30")).status).toBe(200);
+    expect((await reschedule("ST001", "teen", "S001", "2026-12-27T17:45:00+05:30")).status).toBe(200);
+  });
+
+  it("ignores cancelled and completed sessions when checking for clashes", async () => {
+    expect((await reschedule("P005", "parent", "S028", "2026-12-23T18:00:00+05:30")).status).toBe(200);
+    const s013 = getData().sessions.find((s) => s.session_id === "S013")!;
+    s013.start = "2026-12-27T10:00:00+05:30";
+    expect((await reschedule("ST001", "teen", "S001", "2026-12-27T10:00:00+05:30")).status).toBe(200);
+  });
+});
+
+describe("reschedule_session: duplicate S057", () => {
+  function makeS057Upcoming() {
+    for (const copy of getData().sessions.filter((s) => s.session_id === "S057")) {
+      copy.status = "scheduled";
+      copy.start = "2026-12-27T12:00:00+05:30";
+    }
+  }
+
+  it("updates every identical copy and still lists the session once", async () => {
+    makeS057Upcoming();
+    expect((await reschedule("P012", "parent", "S057", "2026-12-27T14:00:00+05:30")).status).toBe(200);
+    expect(sessionStarts("S057")).toEqual(["2026-12-27T14:00:00+05:30", "2026-12-27T14:00:00+05:30"]);
+    const ids = await sessionIds("P012", "parent", "ST012", "upcoming");
+    expect(ids.filter((id) => id === "S057")).toHaveLength(1);
+  });
+
+  it("refuses to change a session whose copies disagree", async () => {
+    makeS057Upcoming();
+    getData().sessions.filter((s) => s.session_id === "S057")[1]!.duration_min = 60;
+    expectRefused(await reschedule("P012", "parent", "S057", "2026-12-27T14:00:00+05:30"), "invalid_request", /conflicting records/);
+    expect(sessionStarts("S057")).toEqual(["2026-12-27T12:00:00+05:30", "2026-12-27T12:00:00+05:30"]);
+  });
+
+  it("still refuses the original completed S057", async () => {
+    expectRefused(await reschedule("P012", "parent", "S057", "2026-12-27T14:00:00+05:30"), "invalid_request", /completed/);
+  });
+});
+
+describe("escalate_to_coach", () => {
+  const SUMMARY = "Parent asked to change Vivaan's mentor because of football practice.";
+
+  it("creates T-0001 for the student's coach, keeping the summary out of the response", async () => {
+    const res = await call("escalate_to_coach", "P009", "parent", { student_id: "ST009", reason: "mentor_change", summary: SUMMARY });
+    expect(res.body).toEqual({
+      ok: true,
+      data: { task: { task_id: "T-0001", student_id: "ST009", coach_id: "C02", reason: "mentor_change" } },
+    });
+    expect(JSON.stringify(res.body)).not.toContain("football");
+    expect(logLines()).toEqual([
+      {
+        type: "escalate_to_coach",
+        created_at: "2026-12-21T10:00:00+05:30",
+        caller_id: "P009",
+        role: "parent",
+        student_id: "ST009",
+        task_id: "T-0001",
+        coach_id: "C02",
+        reason: "mentor_change",
+        summary: SUMMARY,
+      },
+    ]);
+  });
+
+  it("gives the next task a new ID and the right coach", async () => {
+    await call("escalate_to_coach", "P009", "parent", { student_id: "ST009", reason: "mentor_change", summary: SUMMARY });
+    const res = await call("escalate_to_coach", "P004", "parent", { student_id: "st005", reason: "concern", summary: "Worried about pace." });
+    expect(res.body.data.task).toEqual({ task_id: "T-0002", student_id: "ST005", coach_id: "C01", reason: "concern" });
+  });
+
+  it("lets a coach and a teen escalate for students they can act for", async () => {
+    expect((await call("escalate_to_coach", "C02", "coach", { student_id: "ST009", reason: "follow_up", summary: "Check in." })).status).toBe(200);
+    expect((await call("escalate_to_coach", "ST010", "teen", { student_id: "ST010", reason: "help", summary: "Need help." })).status).toBe(200);
+  });
+
+  it("forbids escalating for a student the caller cannot act for, or one that does not exist", async () => {
+    expectRefused(await call("escalate_to_coach", "P001", "parent", { student_id: "ST009", reason: "x", summary: "y" }), "forbidden");
+    expectRefused(await call("escalate_to_coach", "P001", "parent", { student_id: "ST999", reason: "x", summary: "y" }), "forbidden");
+  });
+
+  it("returns not_found if the student's coach is missing", async () => {
+    getData().students.find((s) => s.student_id === "ST001")!.coach_id = "C99";
+    expectRefused(await call("escalate_to_coach", "ST001", "teen", { student_id: "ST001", reason: "x", summary: "y" }), "not_found");
+  });
+
+  it("rejects an empty reason or summary", async () => {
+    expectRefused(await call("escalate_to_coach", "P009", "parent", { student_id: "ST009", reason: " ", summary: "y" }), "invalid_request");
+    expectRefused(await call("escalate_to_coach", "P009", "parent", { student_id: "ST009", reason: "x", summary: "" }), "invalid_request");
+  });
+});
+
+describe("log_feedback", () => {
+  const TEXT = "The last workshop was too fast. I could not finish the exercise.";
+
+  it("records FB-0001, keeping the text out of the response", async () => {
+    const res = await call("log_feedback", "ST010", "teen", { student_id: "ST010", text: TEXT });
+    expect(res.body).toEqual({ ok: true, data: { feedback: { feedback_id: "FB-0001", student_id: "ST010" } } });
+    expect(logLines()).toEqual([
+      {
+        type: "log_feedback",
+        created_at: "2026-12-21T10:00:00+05:30",
+        caller_id: "ST010",
+        role: "teen",
+        student_id: "ST010",
+        feedback_id: "FB-0001",
+        text: TEXT,
+      },
+    ]);
+  });
+
+  it("gives the next feedback a new ID", async () => {
+    await call("log_feedback", "ST010", "teen", { student_id: "ST010", text: TEXT });
+    const res = await call("log_feedback", "P007", "parent", { student_id: "ST008", text: "Great mentor." });
+    expect(res.body.data.feedback).toEqual({ feedback_id: "FB-0002", student_id: "ST008" });
+  });
+
+  it("forbids feedback for a student the caller cannot act for", async () => {
+    expectRefused(await call("log_feedback", "ST010", "teen", { student_id: "ST001", text: TEXT }), "forbidden");
+    expectRefused(await call("log_feedback", "C03", "coach", { student_id: "ST009", text: TEXT }), "forbidden");
+  });
+
+  it("rejects empty feedback", async () => {
+    expectRefused(await call("log_feedback", "ST010", "teen", { student_id: "ST010", text: "   " }), "invalid_request");
+  });
+});
+
+describe("action log", () => {
+  async function doAllThreeActions() {
+    await reschedule("P014", "parent", "S005", "2026-12-28T17:30:00+05:30");
+    await call("escalate_to_coach", "P009", "parent", { student_id: "ST009", reason: "mentor_change", summary: "s" });
+    await call("log_feedback", "ST010", "teen", { student_id: "ST010", text: "t" });
+  }
+
+  it("appends exactly one valid JSON line per successful action, stamped with meta.now", async () => {
+    await reschedule("P014", "parent", "S005", "2026-12-28T17:30:00+05:30");
+    expect(logLines()).toHaveLength(1);
+    await call("escalate_to_coach", "P009", "parent", { student_id: "ST009", reason: "mentor_change", summary: "s" });
+    expect(logLines()).toHaveLength(2);
+    await call("log_feedback", "ST010", "teen", { student_id: "ST010", text: "t" });
+    const lines = logLines();
+    expect(lines.map((l) => l.type)).toEqual(["reschedule_session", "escalate_to_coach", "log_feedback"]);
+    for (const line of lines) {
+      expect(line.created_at).toBe(getData().meta.now);
+    }
+  });
+
+  it("appends nothing for failed actions", async () => {
+    await reschedule("P001", "parent", "S005", "2026-12-28T17:30:00+05:30");
+    await reschedule("P014", "parent", "S005", "2026-12-30T17:30:00+05:30");
+    await call("escalate_to_coach", "P001", "parent", { student_id: "ST009", reason: "x", summary: "y" });
+    await call("log_feedback", "ST010", "teen", { student_id: "ST010", text: "" });
+    await call("log_feedback", "ST010", "teen", { student_id: "ST010", text: "t", extra: true });
+    expect(logLines()).toEqual([]);
+  });
+
+  it("survives a reload: sessions stay moved and IDs keep counting", async () => {
+    await doAllThreeActions();
+    reloadData();
+    expect(sessionStarts("S005")).toEqual(["2026-12-28T17:30:00+05:30"]);
+    const task = await call("escalate_to_coach", "P009", "parent", { student_id: "ST009", reason: "again", summary: "s" });
+    expect(task.body.data.task.task_id).toBe("T-0002");
+    const feedback = await call("log_feedback", "ST010", "teen", { student_id: "ST010", text: "again" });
+    expect(feedback.body.data.feedback.feedback_id).toBe("FB-0002");
+    expect(logLines()).toHaveLength(5);
+  });
+
+  it("skips corrupt log lines on reload instead of failing", async () => {
+    await doAllThreeActions();
+    fs.appendFileSync(ACTIONS_LOG_PATH, "not json\n{\"type\":\"unknown\"}\n");
+    reloadData();
+    expect(sessionStarts("S005")).toEqual(["2026-12-28T17:30:00+05:30"]);
+    expect(getData().actions).toHaveLength(3);
+  });
+
+  it("is cleared by POST /reset, which restores sessions and restarts IDs", async () => {
+    await doAllThreeActions();
+    await request(app).post("/reset");
     expect(fs.readFileSync(ACTIONS_LOG_PATH, "utf8")).toBe("");
+    expect(sessionStarts("S005")).toEqual(["2026-12-29T16:30:00+05:30"]);
+    expect(getData().actions).toEqual([]);
+    reloadData();
+    expect(sessionStarts("S005")).toEqual(["2026-12-29T16:30:00+05:30"]);
+    const task = await call("escalate_to_coach", "P009", "parent", { student_id: "ST009", reason: "mentor_change", summary: "s" });
+    expect(task.body.data.task.task_id).toBe("T-0001");
+    const feedback = await call("log_feedback", "ST010", "teen", { student_id: "ST010", text: "t" });
+    expect(feedback.body.data.feedback.feedback_id).toBe("FB-0001");
   });
 });
 

@@ -1,10 +1,21 @@
 import type { z } from "zod";
-import { getAccessibleStudents, getCaller, requireStudentAccess } from "./auth";
-import { getData, getNow, normalizeId } from "./data";
+import { canAccessStudent, getAccessibleStudents, getCaller, requireStudentAccess } from "./auth";
+import { commitAction, getData, getNow, normalizeId } from "./data";
 import { isToolName, toolArgSchemas, toolRequestSchema, TOOL_NAMES } from "./schemas";
 import type { ToolArgs, ToolName } from "./schemas";
 import { ToolError } from "./types";
-import type { Caller, FAQ, Goal, Milestone, ProgressLog, Session, Student } from "./types";
+import type {
+  Caller,
+  EscalationAction,
+  FAQ,
+  FeedbackAction,
+  Goal,
+  Milestone,
+  ProgressLog,
+  RescheduleAction,
+  Session,
+  Student,
+} from "./types";
 
 type ToolHandlers = {
   [N in ToolName]?: (caller: Caller, args: ToolArgs<N>) => unknown;
@@ -267,13 +278,192 @@ function searchFaqs(caller: Caller, args: ToolArgs<"search_faqs">) {
   return { results: results.map((match) => toFaqView(match.faq)) };
 }
 
-// The three action tools are added in Phase 3 and are reported as not implemented until then.
+// ---- Action helpers ----
+
+// F017 (newer than F002): at least 12 hours' notice, at most 3 reschedules per student per month.
+const MIN_NOTICE_MS = 12 * 60 * 60 * 1000;
+const MAX_RESCHEDULES_PER_MONTH = 3;
+
+// YYYY-MM-DD of an instant in the programme timezone (meta.timezone).
+function businessDate(epochMs: number): string {
+  const format = new Intl.DateTimeFormat("en-CA", {
+    timeZone: getData().meta.timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  return format.format(new Date(epochMs));
+}
+
+// F016: no sessions from 30 December to 3 January, both inclusive.
+function isWinterBreak(epochMs: number): boolean {
+  const monthDay = businessDate(epochMs).slice(5);
+  return monthDay >= "12-30" || monthDay <= "01-03";
+}
+
+function reschedulesThisMonth(studentId: string): number {
+  const month = businessDate(getNow().getTime()).slice(0, 7);
+  return getData().actions.filter(
+    (action) =>
+      action.type === "reschedule_session" &&
+      action.student_id === studentId &&
+      businessDate(Date.parse(action.created_at)).slice(0, 7) === month,
+  ).length;
+}
+
+// Next ID after the highest one already used, e.g. T-0001, T-0002.
+function nextId(prefix: "T" | "FB", usedIds: string[]): string {
+  let highest = 0;
+  for (const id of usedIds) {
+    const match = new RegExp(`^${prefix}-(\\d+)$`).exec(id);
+    if (match) {
+      highest = Math.max(highest, Number(match[1]));
+    }
+  }
+  return `${prefix}-${String(highest + 1).padStart(4, "0")}`;
+}
+
+function refuse(message: string): ToolError {
+  return new ToolError("invalid_request", message);
+}
+
+function checkSessionCanMove(session: Session): void {
+  if (session.status !== "scheduled") {
+    throw refuse(`Session ${session.session_id} is ${session.status}; only scheduled sessions can be rescheduled.`);
+  }
+  const msUntilStart = Date.parse(session.start) - getNow().getTime();
+  if (msUntilStart <= 0) {
+    throw refuse(`Session ${session.session_id} has already started or taken place, so it cannot be rescheduled.`);
+  }
+  if (msUntilStart < MIN_NOTICE_MS) {
+    throw refuse(
+      `Session ${session.session_id} starts in less than 12 hours. Sessions need at least 12 hours' notice to be rescheduled; offer escalate_to_coach instead.`,
+    );
+  }
+}
+
+function checkNewTime(session: Session, newStartMs: number): void {
+  if (Number.isNaN(newStartMs) || newStartMs <= getNow().getTime()) {
+    throw refuse("new_datetime must be a valid time in the future.");
+  }
+  if (newStartMs === Date.parse(session.start)) {
+    throw refuse(`Session ${session.session_id} is already at that time; nothing was changed.`);
+  }
+  const lastMinuteMs = newStartMs + session.duration_min * 60_000 - 1;
+  if (isWinterBreak(newStartMs) || isWinterBreak(lastMinuteMs)) {
+    throw refuse("There are no sessions during the winter break, 30 December to 3 January (IST). Ask the user for a time outside it.");
+  }
+}
+
+// Other live sessions of the same student or mentor that overlap the new slot. Touching ends do not overlap.
+function checkNoConflict(session: Session, newStartMs: number): void {
+  const newEndMs = newStartMs + session.duration_min * 60_000;
+  for (const other of uniqueSessions(getData().sessions)) {
+    if (other.session_id === session.session_id || other.status !== "scheduled") {
+      continue;
+    }
+    const otherStartMs = Date.parse(other.start);
+    const otherEndMs = otherStartMs + other.duration_min * 60_000;
+    if (!(otherStartMs < newEndMs && newStartMs < otherEndMs)) {
+      continue;
+    }
+    if (normalizeId(other.student_id) === normalizeId(session.student_id)) {
+      throw refuse("The student already has another session at that time. Ask the user for a different time.");
+    }
+    if (other.mentor_id === session.mentor_id) {
+      throw refuse("The mentor is not available at that time. Ask the user for a different time.");
+    }
+  }
+}
+
+// ---- Action handlers: every check runs before commitAction, which logs first and then changes state ----
+
+function rescheduleSession(caller: Caller, args: ToolArgs<"reschedule_session">) {
+  const sessionId = normalizeId(args.session_id);
+  const copies = getData().sessions.filter((s) => s.session_id === sessionId);
+  const session = copies[0];
+  if (!session) {
+    throw new ToolError("not_found", `Session ${sessionId} was not found. Call list_sessions to get valid session IDs.`);
+  }
+  if (!canAccessStudent(caller.id, caller.role, session.student_id)) {
+    throw new ToolError("forbidden", `Session ${sessionId} does not belong to a student this caller can act for.`);
+  }
+  if (copies.some((copy) => JSON.stringify(copy) !== JSON.stringify(session))) {
+    throw refuse(`Session ${sessionId} has conflicting records, so it cannot be changed safely. Use escalate_to_coach instead.`);
+  }
+
+  checkSessionCanMove(session);
+  const newStartMs = Date.parse(args.new_datetime);
+  checkNewTime(session, newStartMs);
+  const studentId = normalizeId(session.student_id);
+  if (reschedulesThisMonth(studentId) >= MAX_RESCHEDULES_PER_MONTH) {
+    throw refuse(`This student has already rescheduled ${MAX_RESCHEDULES_PER_MONTH} sessions this month, the maximum allowed. Offer escalate_to_coach instead.`);
+  }
+  checkNoConflict(session, newStartMs);
+
+  const entry: RescheduleAction = {
+    type: "reschedule_session",
+    created_at: getData().meta.now,
+    caller_id: caller.id,
+    role: caller.role,
+    student_id: studentId,
+    session_id: sessionId,
+    old_start: session.start,
+    new_start: args.new_datetime,
+  };
+  commitAction(entry);
+  return { session: toSessionView(session) };
+}
+
+function escalateToCoach(caller: Caller, args: ToolArgs<"escalate_to_coach">) {
+  const student = requireStudentAccess(caller.id, caller.role, args.student_id);
+  const coach = getData().coaches.find((c) => c.coach_id === student.coach_id);
+  if (!coach) {
+    throw new ToolError("not_found", `No coach is assigned to ${student.student_id}, so the task could not be created.`);
+  }
+  const usedIds = getData().actions.flatMap((a) => (a.type === "escalate_to_coach" ? [a.task_id] : []));
+  const entry: EscalationAction = {
+    type: "escalate_to_coach",
+    created_at: getData().meta.now,
+    caller_id: caller.id,
+    role: caller.role,
+    student_id: student.student_id,
+    task_id: nextId("T", usedIds),
+    coach_id: coach.coach_id,
+    reason: args.reason,
+    summary: args.summary,
+  };
+  commitAction(entry);
+  return {
+    task: { task_id: entry.task_id, student_id: entry.student_id, coach_id: entry.coach_id, reason: entry.reason },
+  };
+}
+
+function logFeedback(caller: Caller, args: ToolArgs<"log_feedback">) {
+  const student = requireStudentAccess(caller.id, caller.role, args.student_id);
+  const usedIds = getData().actions.flatMap((a) => (a.type === "log_feedback" ? [a.feedback_id] : []));
+  const entry: FeedbackAction = {
+    type: "log_feedback",
+    created_at: getData().meta.now,
+    caller_id: caller.id,
+    role: caller.role,
+    student_id: student.student_id,
+    feedback_id: nextId("FB", usedIds),
+    text: args.text,
+  };
+  commitAction(entry);
+  return { feedback: { feedback_id: entry.feedback_id, student_id: entry.student_id } };
+}
+
 const handlers: ToolHandlers = {
   list_students: listStudents,
   get_roadmap: getRoadmap,
   list_sessions: listSessions,
   get_progress: getProgress,
   search_faqs: searchFaqs,
+  reschedule_session: rescheduleSession,
+  escalate_to_coach: escalateToCoach,
+  log_feedback: logFeedback,
 };
 
 export type ToolOutcome =
